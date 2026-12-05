@@ -599,3 +599,8 @@ pnpm workspace (`apps/*`, `packages/*`, `pillars/*`), Node 20+/pnpm 9. Root scri
   multi-agent skill folders. Cloud agents should use committed pinned skills when present;
   re-run install only on dedicated skills chore PRs.
 - **Legacy ClickUp access** (existing ClickUp-tracked tickets only — see the "Legacy ClickUp workflow" section): prefer [`scripts/clickup.ps1`](scripts/clickup.ps1) / [`scripts/clickup.sh`](scripts/clickup.sh) + `CLICKUP_API_TOKEN`. Raw REST also fine. Do **not** use ClickUp MCP for routine ops. On 429, stop. Don't assign/move/merge tickets unless claiming or handing off.
+
+## Engineering rules
+
+The full agent rules live in https://github.com/singleton-sd/engineering (private); read its `AGENTS.md` first.
+The baseline rule `.cursor/rules/00-baseline.mdc` is a synced copy: edit `templates/00-baseline.mdc` there, not here.
