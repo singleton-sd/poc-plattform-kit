@@ -329,6 +329,10 @@ printf '%s\n' "$tag" > "$DIR/out/reconcile-tags.txt"
 plan_release=$release
 [ "$MUTATION" = wrong-release ] && plan_release=$source
 jq -n --arg s "$source" --arg r "$plan_release" --arg t "$tag" '{source: $s, release: $r, tags: [$t]}' > "$DIR/out/plan.json"
+case "$MUTATION" in already-pushed | tagged-off-main)
+  [ "$MUTATION" = already-pushed ] && git push -q ../origin.git "$release:refs/heads/main"
+  git -C ../repo fetch -q ../plan "refs/tags/$tag:refs/tags/$tag" ;;
+esac
 cd ../repo
 GITHUB_OUTPUT="$DIR/github-output" PLAN_DIR="$DIR/out" bash "$DIR/verify.sh"
 `;
@@ -351,7 +355,15 @@ test('release.yml push job verifies the prepared release bundle', async () => {
   assert.match(good.output, /^released=true$/m);
   assert.match(good.output, /^tags=@poc-plattform-kit\/web@0\.20\.0$/m);
 
+  // A re-run after the push landed and a later step failed: skip the push,
+  // still reconcile and dispatch.
+  const rerun = runVerify(verify, 'already-pushed');
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.match(rerun.output, /^pushed=true$/m);
+  assert.match(rerun.output, /^released=true$/m);
+
   const refusals = {
+    'tagged-off-main': 'is tagged but not on main',
     'extra-file': 'must not change README.md',
     'pkg-field': 'changes more than its version',
     'changelog-delete': 'CHANGELOG.md must only gain lines',

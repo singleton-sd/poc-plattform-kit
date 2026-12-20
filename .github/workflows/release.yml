@@ -197,8 +197,28 @@ jobs:
           release="$(jq -r .release "${plan}")"
           [[ "${release}" =~ ^[0-9a-f]{40}$ ]] || fail "plan.json release is not a commit id."
           [[ -z "$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort | uniq -d)" ]] || fail "plan.json repeats a tag."
+          # A re-run after this job already pushed (a later step failed): every
+          # planned tag is on the planned commit, which is on main on top of the
+          # prepared commit. Skip the push; reconcile and dispatch still run.
+          pushed=true
           for tag in "${tags[@]}"; do
             [[ "${tag}" =~ ${tag_re} ]] || fail "Invalid planned tag: '${tag}'."
+            [[ "$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)" == "${release}" ]] || pushed=false
+          done
+          if [[ "${pushed}" == true ]]; then
+            git merge-base --is-ancestor "${release}" refs/remotes/origin/main || fail "${release} is tagged but not on main."
+            [[ "$(git rev-list --parents -n1 "${release}")" == "${release} ${source}" ]] \
+              || fail "The tagged release commit is not on top of the prepared commit."
+            {
+              echo "released=true"
+              echo "pushed=true"
+              echo "sha=${release}"
+              echo "tags=$(IFS=,; echo "${tags[*]}")"
+            } >> "$GITHUB_OUTPUT"
+            echo "${tags[*]} already pushed by an earlier attempt."
+            exit 0
+          fi
+          for tag in "${tags[@]}"; do
             ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || fail "Tag ${tag} already exists."
           done
           bot="singleton-release[bot] <singleton-release[bot]@users.noreply.github.com>"
@@ -327,7 +347,7 @@ jobs:
           repositories: ${{ github.event.repository.name }}
 
       - name: Push the release commit and tags to main
-        if: steps.verify.outputs.released == 'true'
+        if: steps.verify.outputs.released == 'true' && steps.verify.outputs.pushed != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_SHA: ${{ steps.verify.outputs.sha }}

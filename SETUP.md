@@ -65,7 +65,10 @@ back to `GITHUB_TOKEN` for the push to `main` or for tags. Checkout uses
 `persist-credentials: false`. If `push` fails after a newer merge (non
 fast-forward), the queued run releases that newer `main`; if that merge was
 a `[skip ci]` commit, run Release from **Actions → Release → Run workflow**
-on `main`.
+on `main`. If `push` fails after its push landed (for example while
+reconciling Releases), use **Re-run failed jobs**: `push` sees the planned
+tags already on the release commit on `main`, skips the push, and still
+reconciles Releases and dispatches deploys.
 
 **One-time App + ruleset setup:**
 
