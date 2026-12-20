@@ -2,6 +2,14 @@
 
 Release history for **@poc-plattform-kit/api**, generated from conventional commits by the release-it workflow.
 
+## 0.30.1 — 2026-12-20
+
+### Fixed
+
+- #424 Build the API image from the lockfile
+
+  pnpm 9 `deploy` ignores pnpm-lock.yaml when node-linker=hoisted and
+
 ## 0.30.0 — 2026-12-20
 
 ### New

@@ -2,6 +2,11 @@
 
 ## 2026-12-20
 
+- **[@poc-plattform-kit/api](apps/api/CHANGELOG.md)** `0.30.0` → `0.30.1` (patch)
+- **[@poc-plattform-kit/web](apps/web/CHANGELOG.md)** `0.19.0` → `0.19.1` (patch)
+- **@poc-plattform-kit/db** `0.4.0` → `0.4.1` (patch)
+## 2026-12-20
+
 - **[@poc-plattform-kit/api](apps/api/CHANGELOG.md)** `0.29.0` → `0.30.0` (minor)
 ## 2026-11-23
 

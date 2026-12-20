@@ -2,6 +2,17 @@
   "product": "@poc-plattform-kit/api",
   "releases": [
     {
+      "version": "0.30.1",
+      "date": "2026-12-20",
+      "changes": [
+        {
+          "type": "Fixed",
+          "summary": "#424 Build the API image from the lockfile",
+          "reason": "pnpm 9 `deploy` ignores pnpm-lock.yaml when node-linker=hoisted and"
+        }
+      ]
+    },
+    {
       "version": "0.30.0",
       "date": "2026-12-20",
       "changes": [
