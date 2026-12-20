@@ -16,10 +16,17 @@
  * Usage:
  *   node scripts/release-changed.mjs           # dry-run
  *   node scripts/release-changed.mjs --ci      # bump, commit, tag, push main
+ *   node scripts/release-changed.mjs --prepare <dir>
  *   node scripts/release-changed.mjs --reconcile-tags
+ *
+ * `--prepare <dir>` (release.yml prepare job, no credentials) does what `--ci`
+ * does up to the commit and annotated tags, then pushes nothing. It writes
+ * `plan.json` ({ source, release, tags }), `release.bundle` (the commit and
+ * tags) and `reconcile-tags.txt` to <dir> for release.yml's push job, which
+ * checks them without running any repo code.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import semver from 'semver';
@@ -28,6 +35,9 @@ import { CLIENT_CHANGELOG_TARGETS, updateClientChangelogs } from './client-chang
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const CI = process.argv.includes('--ci');
 const RECONCILE_TAGS = process.argv.includes('--reconcile-tags');
+const PREPARE_INDEX = process.argv.indexOf('--prepare');
+const PREPARE = PREPARE_INDEX !== -1;
+const PREPARE_DIR = PREPARE ? process.argv[PREPARE_INDEX + 1] : undefined;
 const RELEASE_SUBJECT = 'chore(release): Release package versions [skip ci]';
 const API_PACKAGE = '@poc-plattform-kit/api';
 /** Paths refreshed when the API package version bumps (Swagger reads package.json). */
@@ -427,10 +437,38 @@ function createAndPushTags(tags) {
   run('git', ['push', 'origin', ...tags], { env: gitEnv });
 }
 
+/**
+ * Write the prepare-mode outputs for release.yml's push job.
+ * @param {string} dir
+ * @param {string} source
+ * @param {string[]} tags
+ */
+function writePrepared(dir, source, tags) {
+  const out = resolve(dir);
+  mkdirSync(out, { recursive: true });
+  const release = tags.length > 0 ? run('git', ['rev-parse', 'HEAD']) : null;
+  writeFileSync(join(out, 'plan.json'), `${JSON.stringify({ source, release, tags }, null, 2)}\n`);
+  if (tags.length > 0) {
+    run('git', [
+      'bundle',
+      'create',
+      join(out, 'release.bundle'),
+      ...tags.map((tag) => `refs/tags/${tag}`),
+      `^${source}`,
+    ]);
+  }
+  const reconcile = collectTagsToReconcile(tags);
+  writeFileSync(join(out, 'reconcile-tags.txt'), reconcile.map((tag) => `${tag}\n`).join(''));
+}
+
 function main() {
-  if (CI) {
+  if (PREPARE && !PREPARE_DIR) {
+    throw new Error('--prepare needs an output directory.');
+  }
+  if (CI || PREPARE) {
     syncToOriginMain();
   }
+  const source = run('git', ['rev-parse', 'HEAD']);
 
   const packages = listWorkspacePackages();
   if (packages.length === 0) {
@@ -438,7 +476,7 @@ function main() {
     return;
   }
 
-  /** @type {{ name: string, path: string, version: string, next: string, increment: Increment, tag: string }[]} */
+  /** @type {{ name: string, path: string, version: string, next: string, increment: Increment, tag: string, messages: string[] }[]} */
   const releases = [];
   /** @type {{ name: string, lastTag: string | null, increment: Increment | null }[]} */
   const scan = [];
@@ -459,10 +497,11 @@ function main() {
       next: resolved.next,
       increment,
       tag: resolved.tag,
+      messages,
     });
   }
 
-  if (!CI) {
+  if (!CI && !PREPARE) {
     console.log('Dry-run — per-package scan (version source = package.json + latest git tag):');
     for (const row of scan) {
       const last = row.lastTag ?? 'no tag';
@@ -473,6 +512,9 @@ function main() {
   }
 
   if (releases.length === 0) {
+    if (PREPARE) {
+      writePrepared(PREPARE_DIR, source, []);
+    }
     if (CI) {
       console.log(`RELEASE_SHA=${run('git', ['rev-parse', 'HEAD'])}`);
     }
@@ -480,7 +522,7 @@ function main() {
     return;
   }
 
-  console.log(CI ? 'Releasing:' : 'Dry-run — would release:');
+  console.log(CI || PREPARE ? 'Releasing:' : 'Dry-run — would release:');
   for (const r of releases) {
     console.log(`  ${r.name}: ${r.version} → ${r.next} (${r.increment}) [${r.tag}]`);
   }
@@ -488,13 +530,13 @@ function main() {
   const apiReleased = releases.some((r) => r.name === API_PACKAGE);
   if (apiReleased) {
     console.log(
-      CI
+      CI || PREPARE
         ? 'API bumped - will refresh OpenAPI client before commit.'
         : 'Would also refresh OpenAPI client (pnpm openapi:export && pnpm openapi:generate).',
     );
   }
 
-  if (!CI) {
+  if (!CI && !PREPARE) {
     console.log('\nRe-run with --ci to bump, commit, tag, and push.');
     return;
   }
@@ -529,10 +571,22 @@ function main() {
     env: { ...process.env, HUSKY: '0' },
   });
 
+  const tags = releases.map((r) => r.tag);
+  if (PREPARE) {
+    for (const tag of tags) {
+      if (tagExists(tag)) throw new Error(`Tag ${tag} already exists.`);
+      run('git', ['tag', '-a', tag, '-m', tag]);
+    }
+    writePrepared(PREPARE_DIR, source, tags);
+    console.log(`RELEASE_SHA=${run('git', ['rev-parse', 'HEAD'])}`);
+    console.log(`RELEASE_TAGS=${tags.join(',')}`);
+    console.log('Release commit and tags prepared (not pushed).');
+    return;
+  }
+
   // Commit first, then tag. Tagging before a rebase-on-push-failure leaves
   // tags pointing at a rewritten commit SHA.
   pushReleaseCommit();
-  const tags = releases.map((r) => r.tag);
   createAndPushTags(tags);
   console.log(`RELEASE_SHA=${run('git', ['rev-parse', 'HEAD'])}`);
   console.log(`RELEASE_TAGS=${tags.join(',')}`);

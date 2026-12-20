@@ -36,22 +36,39 @@ Key Vault Secrets User on that vault for release.
 
 | Artifact | Name | Scope |
 | --- | --- | --- |
-| Workflow | `release.yml` | On merge to `main`, bump changed packages, commit + tag, push `HEAD:main`, reconcile GitHub Releases, dispatch deploys only for tagged packages |
+| Workflow | `release.yml` | On merge to `main`: `prepare` bumps changed packages, commits and tags locally (no credentials); `push` checks that and pushes main + tags atomically, reconciles GitHub Releases; `dispatch` starts deploys only for tagged packages |
 | GitHub App | `singleton-release` | Installed on `singleton-sd`; **Contents** read/write (commits, tags, Releases), **Actions** read/write (`workflow_dispatch`), **Metadata** read |
 | Variable | `RELEASE_APP_ID` | Numeric GitHub App id (repository or org Variable) |
-| Secret | `RELEASE_APP_PRIVATE_KEY` | App private key (PEM). Exception to “no secrets in GitHub Secrets”; never a PAT; never loaded from Key Vault |
+| Variables | `AZURE_RELEASE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RELEASE_KEY_VAULT_NAME` | Key Vault over GitHub OIDC (main only) for the App private key, read by `singleton-sd/.github/actions/release-app-token@v1` (singleton-sd/.github#110) |
+| Secret | `RELEASE_APP_PRIVATE_KEY` | Transition fallback only, used when all four Azure variables are empty. Never a PAT |
 | Loop skip | commit message | Skip `[skip ci]` / `chore(release):` only — **not** by `github.actor` |
 | Deploy version | git tag + bumped `package.json` | `deploy-api.yml` / `deploy-web.yml` set `APP_VERSION` / `NEXT_PUBLIC_APP_VERSION` from the tag and check out that commit |
 
-Missing `RELEASE_APP_ID` or `RELEASE_APP_PRIVATE_KEY` fails the job with a
-clear error. The workflow **never** falls back to `GITHUB_TOKEN` for the
-push to `main` or for tags. Checkout uses `persist-credentials: false`;
-the App token authenticates `origin` for the release commit, tags, GitHub
-Releases, and `workflow_dispatch`. The token is minted with
-`permission-contents: write` and `permission-actions: write`. Production
-deploys are `workflow_dispatch`ed for tagged packages only — they do not
-trigger on tag push. The App installation must have repository
-**Actions: write** for dispatch to succeed.
+The App key never shares a job with repo or dependency code
+(singleton-sd/.github#118). `prepare` (`contents: read`, no secrets, no
+`id-token`) runs `pnpm install` and `release-changed.mjs --prepare`, which
+bumps, refreshes the OpenAPI client after an API bump, writes the changelogs,
+commits and tags locally, and uploads `plan.json`, a git bundle and the tags
+that still lack a GitHub Release. `push` (`id-token: write`) runs no repo
+code: it checks the bundle with bash, git and jq (one release commit by
+`singleton-release[bot]` on the prepared commit, the exact message, annotated
+tags for exactly the planned packages, package.json changes limited to the
+version, the prepared commit already on `main`, `CHANGELOG.md` and the client
+changelog Markdown only gaining lines, the client changelog JSON only gaining
+a first entry for the new version, and after an API bump `openapi.json`
+changing only `info.version`; nothing else may change), then mints the App
+token (`contents: write`, this repository only), pushes main and the tags in
+one atomic push and creates missing GitHub Releases. `dispatch` runs no repo code: the job `GITHUB_TOKEN`
+(`actions: write`) `workflow_dispatch`es production deploys for tagged
+packages only; they do not trigger on tag push. The workflow **never** falls
+back to `GITHUB_TOKEN` for the push to `main` or for tags. Checkout uses
+`persist-credentials: false`. If `push` fails after a newer merge (non
+fast-forward), the queued run releases that newer `main`; if that merge was
+a `[skip ci]` commit, run Release from **Actions → Release → Run workflow**
+on `main`. If `push` fails after its push landed (for example while
+reconciling Releases), use **Re-run failed jobs**: `push` sees the planned
+tags already on the release commit on `main`, skips the push, and still
+reconciles Releases and dispatches deploys.
 
 **One-time App + ruleset setup:**
 

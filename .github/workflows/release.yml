@@ -2,14 +2,31 @@
 # releasable conventional commits since its last @scope/name@version tag,
 # commits version bumps + CHANGELOG.md as
 # "chore(release): Release package versions [skip ci]", tags, and pushes
-# to main. The singleton-release GitHub App (vars.RELEASE_APP_ID +
-# secrets.RELEASE_APP_PRIVATE_KEY) authenticates the push and is on the
-# main branch ruleset bypass list. Production deploys trigger only for
+# to main. The singleton-release GitHub App authenticates the push and is on
+# the main branch ruleset bypass list. Production deploys trigger only for
 # packages this run actually tagged.
 #
 # Loop skip is by commit message, not actor: the App's non-release commits
 # (if any) still run this workflow; only `[skip ci]` / `chore(release):`
 # skip it.
+#
+# Three jobs (singleton-sd/.github#110, #118):
+# prepare: untrusted. Dependencies and repo scripts run here (pnpm install,
+#   `release-changed.mjs --prepare`, which bumps, refreshes the OpenAPI client
+#   after an API bump, writes the changelogs, commits and tags locally). It
+#   uploads plan.json, the commit and tags as a git bundle, and the tags that
+#   still need a GitHub Release. contents: read; no App token, no id-token,
+#   no secrets.
+# push: runs no repo code (no install, no node/pnpm, no repo scripts or
+#   hooks). It checks the bundle with bash, git and jq against the prepared
+#   main commit, mints the App token from Key Vault over main-only OIDC
+#   (singleton-sd/.github actions/release-app-token), pushes main and the tags
+#   in one atomic push and creates the missing GitHub Releases.
+# dispatch: runs no repo code. The job GITHUB_TOKEN (actions: write) starts
+#   the deploy workflows for the packages push tagged.
+# Known limit: the new entries in the client changelogs (text from commit
+# messages) are written by repo code in prepare; push checks their shape and
+# that earlier entries are unchanged, not the wording.
 name: Release
 
 on:
@@ -21,60 +38,39 @@ concurrency:
   group: release-main
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  release:
+  prepare:
     if: >
-      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' &&
       (
-        github.event_name == 'push' &&
-        github.ref == 'refs/heads/main' &&
-        !contains(github.event.head_commit.message, '[skip ci]') &&
-        !startsWith(github.event.head_commit.message, 'chore(release):')
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event_name == 'push' &&
+          !contains(github.event.head_commit.message, '[skip ci]') &&
+          !startsWith(github.event.head_commit.message, 'chore(release):')
+        )
       )
+    name: prepare (untrusted)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
-      actions: write
+      contents: read
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      released: ${{ steps.plan.outputs.released }}
+      reconcile: ${{ steps.plan.outputs.reconcile }}
     env:
       # Placeholders so `pnpm openapi:export` (Prisma generate) can run after an API bump.
       DATABASE_URL: 'postgresql://ci:ci@127.0.0.1:5432/ci?schema=public'
       DATABASE_URL_UNPOOLED: 'postgresql://ci:ci@127.0.0.1:5432/ci?schema=public'
     steps:
-      - name: Require singleton-release App credentials
-        env:
-          RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-        run: |
-          missing=0
-          if [ -z "${RELEASE_APP_ID}" ]; then
-            echo '::error::Repository variable RELEASE_APP_ID is missing. Set it to the singleton-release GitHub App id. Do not fall back to GITHUB_TOKEN.'
-            missing=1
-          fi
-          if [ -z "${RELEASE_APP_PRIVATE_KEY}" ]; then
-            echo '::error::Repository secret RELEASE_APP_PRIVATE_KEY is missing. Set it to the singleton-release GitHub App private key. Do not fall back to GITHUB_TOKEN.'
-            missing=1
-          fi
-          if [ "$missing" -ne 0 ]; then
-            echo 'Release cannot push to main without the singleton-release App. See SETUP.md.'
-            exit 1
-          fi
-
-      - name: Create singleton-release App token
-        id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: singleton-sd
-          permission-contents: write
-          permission-actions: write
-
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: main
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
-          # Keep the write token out of git config until the push step.
           persist-credentials: false
 
       - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
@@ -89,46 +85,292 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Configure git identity
-        env:
-          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-        run: |
-          slug="${APP_SLUG:-singleton-release}"
-          git config user.name "${slug}[bot]"
-          git config user.email "${slug}[bot]@users.noreply.github.com"
-
-      - name: Release changed packages
-        id: release
+      - name: Prepare the release commit and tags
         env:
           HUSKY: '0'
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          git remote set-url origin \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          output=$(pnpm release:ci)
-          echo "$output"
-          sha=$(echo "$output" | sed -n 's/^RELEASE_SHA=//p' | tail -n1)
-          tags=$(echo "$output" | sed -n 's/^RELEASE_TAGS=//p' | tail -n1)
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
-          if echo "$output" | grep -q 'Release commit and tags pushed.'; then
-            echo "released=true" >> "$GITHUB_OUTPUT"
-          else
+          git config --local user.name "singleton-release[bot]"
+          git config --local user.email "singleton-release[bot]@users.noreply.github.com"
+          git config --local core.hooksPath /dev/null
+          node scripts/release-changed.mjs --prepare "${RUNNER_TEMP}/release-plan"
+
+      - name: Keep only tags without a GitHub Release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/release-plan"
+          missing=""
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            if gh release view "$tag" >/dev/null 2>&1; then
+              continue
+            fi
+            missing+="${tag}"$'\n'
+          done < "${dir}/reconcile-tags.txt"
+          printf '%s' "$missing" > "${dir}/reconcile-tags.txt"
+          released=false
+          [ "$(jq '.tags | length' "${dir}/plan.json")" -eq 0 ] || released=true
+          reconcile=false
+          [ -z "$missing" ] || reconcile=true
+          {
+            echo "source=$(jq -r .source "${dir}/plan.json")"
+            echo "released=${released}"
+            echo "reconcile=${reconcile}"
+          } >> "$GITHUB_OUTPUT"
+          echo "released=${released}; tags without a GitHub Release: ${missing:-none}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.plan.outputs.released == 'true' || steps.plan.outputs.reconcile == 'true'
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan/
+          if-no-files-found: error
+          retention-days: 7
+          # 'Re-run all jobs' uploads again under the same name.
+          overwrite: true
+
+  push:
+    # Runs no repo code. The only job here with id-token: write (main-only Key
+    # Vault read of the App key).
+    needs: prepare
+    if: github.ref == 'refs/heads/main' && (needs.prepare.outputs.released == 'true' || needs.prepare.outputs.reconcile == 'true')
+    name: push (no repo code)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      released: ${{ steps.verify.outputs.released }}
+      sha: ${{ steps.verify.outputs.sha }}
+      tags: ${{ steps.verify.outputs.tags }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan
+
+      # scripts/release-changed.test.mjs runs this step's script against good
+      # and bad bundles. Keep it self-contained (bash, git and jq only).
+      - name: Verify the release bundle
+        id: verify
+        env:
+          PLAN_DIR: ${{ runner.temp }}/release-plan
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          plan="${PLAN_DIR}/plan.json"
+          tag_re='^@poc-plattform-kit/[a-z0-9][a-z0-9-]*@(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          jq -e '(.source | type == "string") and (.tags | type == "array") and all(.tags[]; type == "string")
+            and ((.release == null) == (.tags | length == 0)) and (.release == null or (.release | type == "string"))' \
+            "${plan}" >/dev/null || fail "plan.json does not have the expected shape."
+          source="$(jq -r .source "${plan}")"
+          [[ "${source}" =~ ^[0-9a-f]{40}$ ]] || fail "plan.json source is not a commit id."
+          [[ "$(git rev-parse HEAD)" == "${source}" ]] || fail "Checkout is not the prepared commit."
+          # Only reviewed code: the prepared commit must already be on main.
+          git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "${source}" refs/remotes/origin/main \
+            || fail "The prepared commit ${source} is not on main."
+          while IFS= read -r tag; do
+            [[ "${tag}" =~ ${tag_re} ]] || fail "reconcile-tags.txt has an invalid tag: '${tag}'."
+          done < "${PLAN_DIR}/reconcile-tags.txt"
+          mapfile -t tags < <(jq -r '.tags[]' "${plan}")
+          if [[ ${#tags[@]} -eq 0 ]]; then
+            [[ ! -e "${PLAN_DIR}/release.bundle" ]] || fail "release.bundle without planned tags."
             echo "released=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing to push; reconcile only."
+            exit 0
           fi
+          listing="$(cd "${PLAN_DIR}" && find . -mindepth 1 -printf '%y %P\n' | LC_ALL=C sort)"
+          [[ "${listing}" == "$(printf 'f %s\n' plan.json reconcile-tags.txt release.bundle)" ]] \
+            || fail "Unexpected artifact contents: ${listing//$'\n'/, }"
+          release="$(jq -r .release "${plan}")"
+          [[ "${release}" =~ ^[0-9a-f]{40}$ ]] || fail "plan.json release is not a commit id."
+          [[ -z "$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort | uniq -d)" ]] || fail "plan.json repeats a tag."
+          # A re-run after this job already pushed (a later step failed): every
+          # planned tag is on the planned commit, which is on main on top of the
+          # prepared commit. Skip the push; reconcile and dispatch still run.
+          pushed=true
+          for tag in "${tags[@]}"; do
+            [[ "${tag}" =~ ${tag_re} ]] || fail "Invalid planned tag: '${tag}'."
+            [[ "$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)" == "${release}" ]] || pushed=false
+          done
+          if [[ "${pushed}" == true ]]; then
+            git merge-base --is-ancestor "${release}" refs/remotes/origin/main || fail "${release} is tagged but not on main."
+            [[ "$(git rev-list --parents -n1 "${release}")" == "${release} ${source}" ]] \
+              || fail "The tagged release commit is not on top of the prepared commit."
+            {
+              echo "released=true"
+              echo "pushed=true"
+              echo "sha=${release}"
+              echo "tags=$(IFS=,; echo "${tags[*]}")"
+            } >> "$GITHUB_OUTPUT"
+            echo "${tags[*]} already pushed by an earlier attempt."
+            exit 0
+          fi
+          for tag in "${tags[@]}"; do
+            ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || fail "Tag ${tag} already exists."
+          done
+          bot="singleton-release[bot] <singleton-release[bot]@users.noreply.github.com>"
+          bundle="${PLAN_DIR}/release.bundle"
+          git bundle verify -q "${bundle}" >/dev/null 2>&1 || fail "release.bundle does not apply on ${source}."
+          heads="$(git bundle list-heads "${bundle}" | cut -d' ' -f2 | LC_ALL=C sort)"
+          [[ "${heads}" == "$(printf 'refs/tags/%s\n' "${tags[@]}" | LC_ALL=C sort)" ]] \
+            || fail "release.bundle must hold exactly the planned tags, got: ${heads//$'\n'/, }"
+          refspecs=()
+          for tag in "${tags[@]}"; do refspecs+=("refs/tags/${tag}:refs/tags/${tag}"); done
+          git fetch -q --no-tags "${bundle}" "${refspecs[@]}"
+          for tag in "${tags[@]}"; do
+            ref="refs/tags/${tag}"
+            [[ "$(git cat-file -t "${ref}")" == tag ]] || fail "${tag} is not an annotated tag."
+            [[ "$(git for-each-ref --format='%(*objecttype) %(contents)' "${ref}")" == "commit ${tag}" ]] \
+              || fail "${tag} must be an annotated tag on a commit with message '${tag}'."
+            [[ "$(git for-each-ref --format='%(taggername) %(taggeremail)' "${ref}")" == "${bot}" ]] \
+              || fail "${tag} is not tagged by singleton-release[bot]."
+            [[ "$(git rev-parse "${ref}^{commit}")" == "${release}" ]] || fail "${tag} is not on the planned release commit."
+          done
+          [[ "$(git rev-list --parents -n1 "${release}")" == "${release} ${source}" ]] \
+            || fail "The release commit must have the prepared commit as its only parent."
+          want_msg="$(printf 'chore(release): Release package versions [skip ci]\n\n'; printf -- '- %s\n' "${tags[@]}")"
+          [[ "$(git log -1 --format=%B "${release}")" == "${want_msg}" ]] || fail "Unexpected release commit message."
+          [[ "$(git log -1 --format='%an <%ae>|%cn <%ce>' "${release}")" == "${bot}|${bot}" ]] \
+            || fail "The release commit is not by singleton-release[bot]."
+          # package.json path for each workspace package name on main.
+          declare -A pkg_file=()
+          while IFS= read -r file; do
+            name="$(git show "${source}:${file}" | jq -r '.name // empty' 2>/dev/null || true)"
+            [[ "${name}" == @poc-plattform-kit/* ]] || continue
+            [[ -z "${pkg_file[${name}]:-}" ]] || fail "Two package.json files name ${name}."
+            pkg_file["${name}"]="${file}"
+          done < <(git ls-tree -r --name-only "${source}" | grep -E '(^|/)package\.json$' | grep -v node_modules)
+          # Allowed paths: M = must change, C = client changelog (may change or
+          # be added), O = OpenAPI spec (may change after an API bump).
+          declare -A allowed=([CHANGELOG.md]=M)
+          declare -A product_of=() version_of=()
+          for tag in "${tags[@]}"; do
+            name="${tag%@*}" version="${tag##*@}"
+            file="${pkg_file[${name}]:-}"
+            [[ -n "${file}" ]] || fail "${name} is not a workspace package on main."
+            allowed["${file}"]=M
+            version_of["${name}"]="${version}"
+            old_json="$(git show "${source}:${file}")"
+            new_json="$(git show "${release}:${file}")" || fail "${file} is missing from the release commit."
+            [[ "$(jq -S 'del(.version)' <<<"${old_json}")" == "$(jq -S 'del(.version)' <<<"${new_json}")" ]] \
+              || fail "${file} changes more than its version."
+            [[ "$(jq -r .version <<<"${new_json}")" == "${version}" ]] || fail "${file} version is not ${version}."
+            old="$(jq -r '.version // "0.0.0"' <<<"${old_json}")"
+            [[ "${old}" != "${version}" && "$(printf '%s\n%s\n' "${old}" "${version}" | sort -V | tail -n1)" == "${version}" ]] \
+              || fail "${name} ${version} is not above ${old}."
+            md="" data=""
+            case "${name}" in
+              @poc-plattform-kit/web) md=apps/web/CHANGELOG.md data=apps/web/src/content/changelog.json ;;
+              @poc-plattform-kit/api) md=apps/api/CHANGELOG.md data=apps/api/src/changelog/changelog.json
+                allowed[packages/api-client/openapi.json]=O ;;
+              @poc-plattform-kit/marketing) md=apps/marketing/CHANGELOG.md data=apps/marketing/src/data/changelog.json ;;
+            esac
+            if [[ -n "${md}" ]]; then
+              allowed["${md}"]=C allowed["${data}"]=C
+              product_of["${md}"]="${name}" product_of["${data}"]="${name}"
+            fi
+          done
+          declare -A seen=()
+          while IFS=$'\t' read -r status path; do
+            seen["${path}"]=1
+            case "${allowed[${path}]:-}:${status}" in
+              M:M | C:M | C:A | O:M) ;;
+              *) fail "The release commit must not change ${path} (${status})." ;;
+            esac
+          done < <(git diff --no-renames --name-status "${source}" "${release}")
+          for path in "${!allowed[@]}"; do
+            [[ "${allowed[${path}]}" != M || -n "${seen[${path}]:-}" ]] || fail "The release commit does not change ${path}."
+          done
+          ! git diff --summary "${source}" "${release}" | grep -E 'mode change|mode 120000|mode 160000' \
+            || fail "The release commit changes a file mode or adds a link or submodule."
+          # Content of the files repo code wrote in prepare.
+          only_adds() {
+            local added="" deleted=""
+            read -r added deleted _ < <(git diff --numstat "${source}" "${release}" -- "$1") || true
+            [[ "${added}" =~ ^[1-9][0-9]*$ && "${deleted}" == 0 ]] \
+              || fail "$1 must only gain lines (added ${added}, deleted ${deleted})."
+          }
+          only_adds CHANGELOG.md
+          for path in "${!product_of[@]}"; do
+            [[ -n "${seen[${path}]:-}" ]] || continue
+            name="${product_of[${path}]}"
+            if [[ "${path}" == *.json ]]; then
+              new_json="$(git show "${release}:${path}")"
+              jq -e --arg p "${name}" --arg v "${version_of[${name}]}" \
+                '.product == $p and (.releases | type == "array") and .releases[0].version == $v' \
+                <<<"${new_json}" >/dev/null || fail "${path} does not start with ${name} ${version_of[${name}]}."
+              old_json="$(git show "${source}:${path}" 2>/dev/null || echo '{"releases": []}')"
+              [[ "$(jq -c '.releases[1:]' <<<"${new_json}")" == "$(jq -c '.releases' <<<"${old_json}")" ]] \
+                || fail "${path} changes earlier releases."
+            else
+              only_adds "${path}"
+            fi
+          done
+          if [[ -n "${seen[packages/api-client/openapi.json]:-}" ]]; then
+            spec=packages/api-client/openapi.json
+            [[ "$(git show "${source}:${spec}" | jq -S 'del(.info.version)')" == "$(git show "${release}:${spec}" | jq -S 'del(.info.version)')" ]] \
+              || fail "${spec} changes more than info.version."
+            [[ "$(git show "${release}:${spec}" | jq -r .info.version)" == "${version_of[@poc-plattform-kit/api]}" ]] \
+              || fail "${spec} info.version is not the API version."
+          fi
+          {
+            echo "released=true"
+            echo "sha=${release}"
+            echo "tags=$(IFS=,; echo "${tags[*]}")"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verified ${tags[*]} at ${release} on ${source}."
+
+      - name: Mint singleton-release App token (Key Vault over OIDC)
+        id: app-token
+        # Org-owned shared action on the moving v1 tag, like every .github@v1 caller.
+        uses: singleton-sd/.github/actions/release-app-token@v1 # zizmor: ignore[unpinned-uses]
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          azure-client-id: ${{ vars.AZURE_RELEASE_CLIENT_ID }}
+          azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          key-vault-name: ${{ vars.AZURE_RELEASE_KEY_VAULT_NAME }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Push the release commit and tags to main
+        if: steps.verify.outputs.released == 'true' && steps.verify.outputs.pushed != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_SHA: ${{ steps.verify.outputs.sha }}
+          RELEASE_TAGS: ${{ steps.verify.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a tags <<< "${RELEASE_TAGS}"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          # One atomic push: main and every tag, or nothing. A newer main makes
+          # it non-fast-forward; the queued run releases that.
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+            push --atomic --no-verify origin "${RELEASE_SHA}:refs/heads/main" "${tags[@]/#/refs/tags/}"
+          echo "Release commit and tags pushed."
 
       - name: Reconcile GitHub Releases
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_TAGS: ${{ steps.release.outputs.tags }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           notes_file=$(mktemp)
           trap 'rm -f "$notes_file"' EXIT
-          # Capture first so a collector failure fails this step. Process
-          # substitution (`done < <(...)`) is asynchronous and would hide it.
-          reconcile_tags=$(node scripts/release-changed.mjs --reconcile-tags)
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             if gh release view "$tag" >/dev/null 2>&1; then
@@ -146,14 +388,27 @@ jobs:
               echo "Failed to create GitHub Release for ${tag}"
               exit 1
             }
-          done <<< "$reconcile_tags"
+          done < "${RUNNER_TEMP}/release-plan/reconcile-tags.txt"
 
+  dispatch:
+    # Runs no repo code (no checkout). workflow_dispatch from the job
+    # GITHUB_TOKEN starts the deploy workflows (the recursion guard does not
+    # apply to workflow_dispatch).
+    needs: push
+    if: needs.push.outputs.released == 'true'
+    name: Dispatch production deploys
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
       - name: Dispatch production deploys
-        if: steps.release.outputs.released == 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_TAGS: ${{ steps.release.outputs.tags }}
-          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAGS: ${{ needs.push.outputs.tags }}
+          RELEASE_SHA: ${{ needs.push.outputs.sha }}
         run: |
           set -euo pipefail
           sha="${RELEASE_SHA}"
