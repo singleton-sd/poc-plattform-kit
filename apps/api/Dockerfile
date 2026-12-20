@@ -12,8 +12,15 @@
 # production image missing the SQLite isolation path. Production deploys must
 # pass --target production.
 #
-# Runtime packaging mirrors scripts/stage-api-deploy.sh:
-#   - hoisted pnpm deploy --prod
+# Runtime packaging (#424):
+#   - pnpm deploy --prod with the default isolated linker + shamefully-hoist.
+#     pnpm 9 deploy ignores pnpm-lock.yaml when node-linker=hoisted and
+#     re-resolves every range from npm; the isolated linker keeps the lockfile
+#     versions, so the image is reproducible; check-deploy-lockfile.mjs fails
+#     the build if /out holds any version the lockfile does not pin.
+#   - the generated Prisma client lives in /out/node_modules/.prisma/client;
+#     the `.prisma` folder next to @prisma/client in the pnpm store is replaced
+#     by a symlink to it (otherwise @prisma/client loads its postinstall stub).
 #   - copy flat dist/main.js (tsconfig.build.json rootDir + cleared paths)
 
 FROM node:20-alpine AS base
@@ -40,13 +47,18 @@ RUN PRISMA_JS="$(find /app/node_modules -path '*/node_modules/prisma/build/index
   && test -n "$PRISMA_JS" \
   && printf '%s\n' \
       'inject-workspace-packages=true' \
-      'node-linker=hoisted' \
       'shamefully-hoist=true' \
       > /app/.npmrc \
   && pnpm --filter @poc-plattform-kit/api deploy --prod /out \
+  && node /app/packages/db/scripts/check-deploy-lockfile.mjs \
+      /app/pnpm-lock.yaml /out/node_modules/.pnpm \
   && rm -rf /out/dist \
   && cp -r /app/apps/api/dist /out/dist \
   && test -f /out/dist/main.js \
+  && test "$(ls -d /out/node_modules/.pnpm/@prisma+client@* | wc -l)" -eq 1 \
+  && PRISMA_CLIENT_PKG="$(node -p "require('fs').realpathSync('/out/node_modules/@prisma/client')")" \
+  && rm -rf "$PRISMA_CLIENT_PKG/../../.prisma" \
+  && ln -s ../../../.prisma "$PRISMA_CLIENT_PKG/../../.prisma" \
   && mkdir -p /out/prisma \
   && cp /app/packages/db/prisma/schema.prisma /out/prisma/schema.prisma \
   && node /app/packages/db/scripts/pin-generator-output.mjs \
@@ -56,7 +68,10 @@ RUN PRISMA_JS="$(find /app/node_modules -path '*/node_modules/prisma/build/index
   && DATABASE_URL="postgresql://ci:ci@localhost:5432/ci?schema=public" \
      DATABASE_URL_UNPOOLED="postgresql://ci:ci@localhost:5432/ci?schema=public" \
      node "$PRISMA_JS" generate --schema=/out/prisma/schema.prisma \
-  && test -f /out/node_modules/.prisma/client/index.js
+  && test -f /out/node_modules/.prisma/client/index.js \
+  && DATABASE_URL="postgresql://ci:ci@localhost:5432/ci?schema=public" \
+     DATABASE_URL_UNPOOLED="postgresql://ci:ci@localhost:5432/ci?schema=public" \
+     node -e "new (require('@prisma/client').PrismaClient)()"
 
 FROM node:20-alpine AS production
 ARG APP_VERSION=
@@ -83,13 +98,18 @@ RUN PRISMA_JS="$(find /app/node_modules -path '*/node_modules/prisma/build/index
   && test -n "$PRISMA_JS" \
   && printf '%s\n' \
       'inject-workspace-packages=true' \
-      'node-linker=hoisted' \
       'shamefully-hoist=true' \
       > /app/.npmrc \
   && pnpm --filter @poc-plattform-kit/api deploy --prod /out \
+  && node /app/packages/db/scripts/check-deploy-lockfile.mjs \
+      /app/pnpm-lock.yaml /out/node_modules/.pnpm \
   && rm -rf /out/dist \
   && cp -r /app/apps/api/dist /out/dist \
   && test -f /out/dist/main.js \
+  && test "$(ls -d /out/node_modules/.pnpm/@prisma+client@* | wc -l)" -eq 1 \
+  && PRISMA_CLIENT_PKG="$(node -p "require('fs').realpathSync('/out/node_modules/@prisma/client')")" \
+  && rm -rf "$PRISMA_CLIENT_PKG/../../.prisma" \
+  && ln -s ../../../.prisma "$PRISMA_CLIENT_PKG/../../.prisma" \
   && mkdir -p /out/prisma \
   && cp /app/packages/db/prisma/schema.preview.prisma /out/prisma/schema.preview.prisma \
   && node /app/packages/db/scripts/pin-generator-output.mjs \
@@ -101,6 +121,8 @@ RUN PRISMA_JS="$(find /app/node_modules -path '*/node_modules/prisma/build/index
   && DATABASE_URL="file:/out/prisma/preview-template.db" \
      node "$PRISMA_JS" generate --schema=/out/prisma/schema.preview.prisma \
   && test -f /out/node_modules/.prisma/client/index.js \
+  && DATABASE_URL="file:/out/prisma/preview-template.db" \
+     node -e "new (require('@prisma/client').PrismaClient)()" \
   && node /app/packages/db/scripts/seed.mjs \
        --scenarios="$PREVIEW_SEED_SCENARIOS" \
        --database-url="file:/out/prisma/preview-template.db" \
