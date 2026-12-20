@@ -2,6 +2,24 @@
 
 Release history for **@poc-plattform-kit/api**, generated from conventional commits by the release-it workflow.
 
+## 0.30.0 — 2026-12-20
+
+### New
+
+- #324 Load Keycloak secret from Key Vault
+
+  Read KEYCLOAK_CLIENT_SECRET from Azure Key Vault at startup when
+
+### Fixed
+
+- #324 Bound Azure and Key Vault timeouts
+
+  Pass AbortSignal.timeout to credential.getToken and getSecret so a
+
+- Fail reconcile when tag collection fails
+
+  Capture --reconcile-tags output before iterating so a collector
+
 ## 0.29.0 — 2026-11-23
 
 ### New

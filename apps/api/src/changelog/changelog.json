@@ -2,6 +2,27 @@
   "product": "@poc-plattform-kit/api",
   "releases": [
     {
+      "version": "0.30.0",
+      "date": "2026-12-20",
+      "changes": [
+        {
+          "type": "New",
+          "summary": "#324 Load Keycloak secret from Key Vault",
+          "reason": "Read KEYCLOAK_CLIENT_SECRET from Azure Key Vault at startup when"
+        },
+        {
+          "type": "Fixed",
+          "summary": "#324 Bound Azure and Key Vault timeouts",
+          "reason": "Pass AbortSignal.timeout to credential.getToken and getSecret so a"
+        },
+        {
+          "type": "Fixed",
+          "summary": "Fail reconcile when tag collection fails",
+          "reason": "Capture --reconcile-tags output before iterating so a collector"
+        }
+      ]
+    },
+    {
       "version": "0.29.0",
       "date": "2026-11-23",
       "changes": [

@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-20
+
+- **[@poc-plattform-kit/api](apps/api/CHANGELOG.md)** `0.29.0` → `0.30.0` (minor)
 ## 2026-11-23
 
 - **[@poc-plattform-kit/api](apps/api/CHANGELOG.md)** `0.28.0` → `0.29.0` (minor)
